@@ -1,8 +1,6 @@
-"""Console Battleship: no external dependencies."""
 from __future__ import annotations
 
 import random
-from collections import deque
 from dataclasses import dataclass, field
 
 SIZE = 10
@@ -66,7 +64,6 @@ class Board:
 
 
 def random_board(rng: random.Random) -> Board:
-    # Restart if random greedy placement blocks a later ship.
     for _ in range(1000):
         board = Board()
         for length in FLEET:
@@ -107,7 +104,7 @@ def render(board: Board, reveal: bool = False) -> str:
         for c in range(SIZE):
             cell = (r, c)
             if cell in board.shots:
-                symbols.append("X" if cell in occupied else "·")
+                symbols.append("X" if cell in occupied else "O")
             elif reveal and cell in occupied:
                 symbols.append("■")
             else:
@@ -117,6 +114,8 @@ def render(board: Board, reveal: bool = False) -> str:
 
 
 class Computer:
+    """AI knows only observed shots and lengths of ships not yet sunk."""
+
     def __init__(self, difficulty: str, rng: random.Random):
         if difficulty not in ("easy", "medium", "hard"):
             raise ValueError("Неизвестная сложность")
@@ -125,42 +124,66 @@ class Computer:
         self.remaining = {(r, c) for r in range(SIZE) for c in range(SIZE)}
         self.misses: set[Coord] = set()
         self.hits: set[Coord] = set()  # Hits belonging to a ship not yet sunk.
-        self.queue: deque[Coord] = deque()
         self.fleet = list(FLEET)
 
-    def choose(self) -> Coord:
-        if self.difficulty == "easy":
-            cell = self.rng.choice(sorted(self.remaining))
-        elif self.difficulty == "medium":
-            while self.queue and self.queue[0] not in self.remaining:
-                self.queue.popleft()
-            if self.queue:
-                cell = self.queue.popleft()
-            else:
-                parity = sorted(p for p in self.remaining if sum(p) % 2 == 0)
-                cell = self.rng.choice(parity or sorted(self.remaining))
+    def targets(self) -> set[Coord]:
+        """Possible finishing shots: extend known line or probe four neighbors."""
+        if not self.hits:
+            return set()
+        rows = {r for r, _ in self.hits}
+        cols = {c for _, c in self.hits}
+        if len(self.hits) > 1 and len(rows) == 1:
+            row = next(iter(rows))
+            columns = [c for _, c in self.hits]
+            candidates = {(row, min(columns) - 1), (row, max(columns) + 1)}
+        elif len(self.hits) > 1 and len(cols) == 1:
+            col = next(iter(cols))
+            row_values = [r for r, _ in self.hits]
+            candidates = {(min(row_values) - 1, col), (max(row_values) + 1, col)}
         else:
-            scores = {cell: 0 for cell in self.remaining}
-            for length in self.fleet:
-                for r in range(SIZE):
-                    for c in range(SIZE):
-                        for dr, dc in ((0, 1), (1, 0)):
-                            placement = {(r + dr * i, c + dc * i)
-                                         for i in range(length)}
-                            if (len(placement) != length
-                                    or any(not (0 <= x < SIZE and 0 <= y < SIZE)
-                                           for x, y in placement)
-                                    or placement & self.misses
-                                    or not placement <= (self.remaining | self.hits)):
-                                continue
-                            # With unresolved hits, prioritise compatible placements.
-                            if self.hits and not self.hits <= placement:
-                                continue
-                            for cell in placement & self.remaining:
-                                scores[cell] += 1
-            maximum = max(scores.values())
-            choices = sorted(p for p, score in scores.items() if score == maximum)
-            cell = self.rng.choice(choices)
+            candidates = {p for hit in self.hits for p in neighbors(hit)}
+        return candidates & self.remaining
+
+    def probability_scores(self) -> dict[Coord, int]:
+        """Count placements compatible with observed misses and active hits."""
+        scores = {cell: 0 for cell in self.remaining}
+        available = self.remaining | self.hits
+        for length in self.fleet:
+            for r in range(SIZE):
+                for c in range(SIZE):
+                    for dr, dc in ((0, 1), (1, 0)):
+                        placement = {(r + dr * i, c + dc * i)
+                                     for i in range(length)}
+                        if (len(placement) != length
+                                or any(not (0 <= x < SIZE and 0 <= y < SIZE)
+                                       for x, y in placement)
+                                or not placement <= available
+                                or (self.hits and not self.hits <= placement)):
+                            continue
+                        for cell in placement & self.remaining:
+                            scores[cell] += 1
+        return scores
+
+    def choose(self) -> Coord:
+        if not self.remaining:
+            raise RuntimeError("Нет доступных клеток для выстрела")
+        if self.difficulty == "easy":
+            choices = sorted(self.remaining)
+        elif self.difficulty == "medium":
+            targets = self.targets()
+            if targets:
+                choices = sorted(targets)
+            else:
+                parity = {p for p in self.remaining if sum(p) % 2 == 0}
+                choices = sorted(parity if max(self.fleet, default=1) > 1 and parity
+                                 else self.remaining)
+        else:
+            scores = self.probability_scores()
+            targets = self.targets()
+            pool = (targets or self.remaining) if self.hits else self.remaining
+            maximum = max(scores[p] for p in pool)
+            choices = sorted(p for p in pool if scores[p] == maximum)
+        cell = self.rng.choice(choices)
         self.remaining.remove(cell)
         return cell
 
@@ -170,21 +193,29 @@ class Computer:
             self.misses.add(cell)
         elif result == "hit":
             self.hits.add(cell)
-            if self.difficulty == "medium":
-                for neighbor in neighbors(cell):
-                    if neighbor in self.remaining and neighbor not in self.queue:
-                        self.queue.appendleft(neighbor)
         elif result == "sunk" and sunk_ship is not None:
             self.hits.difference_update(sunk_ship)
             if len(sunk_ship) in self.fleet:
                 self.fleet.remove(len(sunk_ship))
-            # Ships cannot touch, so surrounding unshot squares are impossible.
+            # Ships cannot touch: eliminate every surrounding unshot cell.
             for ship_cell in sunk_ship:
                 for nearby in neighbors(ship_cell, diagonal=True):
                     self.remaining.discard(nearby)
-            if self.difficulty == "medium":
-                self.queue.clear()
-        # No repeat result: choose() never returns a previously fired square.
+
+
+def format_coord(cell: Coord) -> str:
+    return f"{chr(ord('A') + cell[1])}{cell[0] + 1}"
+
+
+def show_final(player: Board, enemy: Board, winner: str, last_shot: Coord) -> None:
+    """Show the decisive move, including the board updated by that move."""
+    print(f"\nПоследний ход: {winner} — {format_coord(last_shot)}. Корабль потоплен!")
+    print("\nИтог — ваше поле:\n" + render(player, reveal=True))
+    print("\nИтог — поле противника:\n" + render(enemy, reveal=True))
+    print(f"Корабли противника: потоплено {enemy.sunk_count}, "
+          f"осталось {enemy.remaining_count}.")
+    print(f"Ваши корабли: потоплено {player.sunk_count}, "
+          f"осталось {player.remaining_count}.")
 
 
 def describe(result: str) -> str:
@@ -224,15 +255,17 @@ def main() -> None:
                 continue
             print("Ваш выстрел:", describe(result))
             if enemy.defeated:
+                show_final(player, enemy, "игрок", target)
                 print("Победа! Вы потопили весь флот противника.")
                 break
         else:
             target = ai.choose()
             result, ship = player.shoot(target)
             ai.observe(target, result, ship)
-            label = f"{chr(ord('A') + target[1])}{target[0] + 1}"
+            label = format_coord(target)
             print(f"Компьютер стреляет в {label}: {describe(result)}")
             if player.defeated:
+                show_final(player, enemy, "компьютер", target)
                 print("Поражение. Ваш флот потоплен.")
                 break
         if result == "miss":
